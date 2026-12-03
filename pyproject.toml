@@ -63,12 +63,7 @@ target-version = "py310"
 line-length = 88
 src = ["src", "tests"]
 extend-exclude = [
-    "constants",
     "eda",
-    "pyspark_pipeline",
-    "sklearn_pipeline",
-    "trainer",
-    "transformer",
 ]
 
 [tool.ruff.lint]

@@ -1,5 +1,9 @@
-# Description: Constants for LightGBM
-DEFAULT_LGBM_PARAMS = {
+from __future__ import annotations
+
+import copy
+from typing import Any
+
+DEFAULT_LGBM_PARAMS: dict[str, Any] = {
     "objective": "binary",
     "num_iterations": 2000,
     "metric": ["auc", "binary_logloss"],
@@ -18,3 +22,8 @@ DEFAULT_LGBM_PARAMS = {
     "verbose_eval": 10,
     "first_metric_only": True,
 }
+
+
+def get_default_lgbm_params(**overrides: Any) -> dict[str, Any]:
+    """Return an independent copy of ``DEFAULT_LGBM_PARAMS`` with ``overrides``."""
+    return {**copy.deepcopy(DEFAULT_LGBM_PARAMS), **overrides}

@@ -577,27 +577,114 @@ print(df_sample)  # row counts per period to sanity-check thin slices
 
 ---
 
-## `sklearn_pipeline/`
+## `ml_utils.trainer`
 
-### `base_feats_generator.py`
+Gradient-boosting trainers with MLflow logging, plus iterative feature selection. Requires the `trainer` extra (`uv sync --extra trainer`). Importing the package does not import `lightgbm`, `catboost`, `shap`, `mlflow`, `matplotlib`, or `plotly`; each is loaded on first use.
 
-sklearn-compatible transformers, composable with `sklearn.pipeline.Pipeline`.
+### `LGBMTrainer` / `CatboostTrainer`
+
+Both trainers share `BaseTrainer`. The problem type (`binary`, `multiclass`, `multilabel`, `regression`) is inferred from the training target; extra keyword arguments are forwarded to the underlying estimator.
+
+```python
+from ml_utils.trainer import CatboostTrainer, LGBMTrainer
+
+trainer = LGBMTrainer(
+    train_set=(X_train, y_train),
+    eval_sets=[(X_val, y_val)],  # may be empty
+    test_set=(X_test, y_test),  # optional
+    categorical_name=["city", "product"],
+    output_dir="runs/lgbm",
+    n_estimators=500,
+    learning_rate=0.05,
+)
+
+# Logs params, metrics, feature importance, SHAP plots and the model to MLflow,
+# and pickles the model to runs/lgbm/model.pkl
+trainer.train(
+    mlflow_run_name="lgbm-baseline",
+    mlflow_tracking_uri="http://mlflow.internal:5000",
+    mlflow_experiment_name="credit-scoring-v2",
+)
+
+# Raw features in, same preprocessing as training
+labels = trainer.predict(X_new)
+proba = trainer.predict_proba(X_new)
+
+# Local path or gs:// URI
+trainer.save_model("gs://my-bucket/models/lgbm/model.pkl")
+model = trainer.load_model("gs://my-bucket/models/lgbm/model.pkl")
+
+cbm = CatboostTrainer(
+    train_set=(X_train, y_train),
+    eval_sets=[(X_val, y_val)],
+    categorical_name=["city", "product"],
+    iterations=500,
+)
+cbm.train(mlflow_tracking_uri="http://mlflow.internal:5000")
+```
+
+- **Categorical features** — `LGBMTrainer` learns the category order of non-numeric `categorical_name` columns on the training set and reuses it for evaluation, test, and inference data; missing and unseen categories map to `-1`. `CatboostTrainer` fills missing categories with `"unknown"` and casts integer features to float. Neither mutates the frames you pass in.
+- **Multilabel** — pass a 2-D target (DataFrame or array). `predict_proba` returns an `(n_samples, n_labels)` array of positive-class probabilities.
+- **Regression** — metrics (`rmse`, `mae`) are computed from `predict`.
+- **Testing / custom clients** — pass `mlflow_client=`, `storage_client=`, `lgb_module=` (`LGBMTrainer`) or `catboost_module=` (`CatboostTrainer`) to replace the lazily imported modules and default clients.
+
+### `LGBMFeatureSelector`
+
+Iterative feature elimination for binary classification: each turn trains a booster, records train/validation/test metrics, and drops the least important `drop_perc` share of features until fewer than `min_features` remain.
+
+```python
+from ml_utils.trainer import LGBMFeatureSelector, get_default_lgbm_params
+
+selector = LGBMFeatureSelector(
+    lgbm_params=get_default_lgbm_params(learning_rate=0.05),
+    train_set=(X_train, y_train),
+    eval_set=(X_val, y_val),
+    test_set=(X_test, y_test),
+    categorical_columns=["city", "product"],
+    feature_importance_type="shap",  # or "lgbm" (gain)
+    drop_perc=0.05,
+    min_features=30,
+    experiment_name="feature-selection",
+    tracking_uri="http://mlflow.internal:5000",
+    disable_display=True,  # set False in a notebook for a live styled summary
+)
+
+summary = selector.run(output_dir="fsel_output")
+metadata = LGBMFeatureSelector.load_metadata("fsel_output/metadata.pkl")
+best_features = metadata["turn_logs"][3]["features_end"]
+```
+
+`DEFAULT_LGBM_PARAMS` holds the default parameters; `get_default_lgbm_params(**overrides)` returns an independent copy that is safe to modify.
+
+---
+
+## `ml_utils.pipelines`
+
+### `ml_utils.pipelines.sklearn`
+
+sklearn-compatible transformers for pandas DataFrames, composable with `sklearn.pipeline.Pipeline`. Requires the `sklearn` extra.
+
+All transformers validate their input columns and return a new DataFrame without modifying the input. Fitted state lives in trailing-underscore attributes (`encodings_`, `bins_`, `top_ids_`, ...), and calling `transform` before `fit` raises `NotFittedError`.
+
+Target encoders take `handle_unknown`: `"nan"` (default) leaves categories unseen during `fit` and missing values as NaN, `"mean"` encodes them with the overall target mean.
 
 ```python
 from sklearn.pipeline import Pipeline
-from sklearn_pipeline.base_feats_generator import (
-    TargetEncoder,
+
+from ml_utils.pipelines.sklearn import (
     BucketTargetEncoder,
-    LogTransformer,
     DropColumnsTransformer,
-    ColumnListTypeFeatureGenerator,
+    InteractionTargetEncoder,
+    LogTransformer,
+    TargetEncoder,
 )
 
 pipeline = Pipeline(
     [
         ("log", LogTransformer(columns=["amount", "balance"])),
         ("bucket", BucketTargetEncoder(columns=["credit_score", "tenure_days"])),
-        ("target", TargetEncoder(columns=["city", "product_category"])),
+        ("target", TargetEncoder(columns=["city", "product"], handle_unknown="mean")),
+        ("interaction", InteractionTargetEncoder("city", "product")),
         ("drop", DropColumnsTransformer(columns=["raw_id", "created_at"])),
     ]
 )
@@ -609,55 +696,96 @@ X_test_transformed = pipeline.transform(X_test)
 **`ColumnListTypeFeatureGenerator`** — for list-type columns (e.g. past product IDs):
 
 ```python
-from sklearn_pipeline.base_feats_generator import ColumnListTypeFeatureGenerator
+from ml_utils.pipelines.sklearn import ColumnListTypeFeatureGenerator
 
-# X["past_products"] = [["loan", "savings"], ["savings"], ["loan", "insurance", "savings"], ...]
+# X["past_products"] = [["loan", "savings"], ["savings"], None, ...]
 gen = ColumnListTypeFeatureGenerator(id_col="past_products", top_n=5)
 X_out = gen.fit_transform(X_train)
 # Adds columns: past_products_loan, past_products_savings, ..., past_products_other
 ```
 
----
+Also available: `SetTypeTransformer(columns, dtype)`.
 
-### `forecast_feats_generator.py`
-
-Specialized transformers for time-aware and ad-format feature engineering.
+#### Time-aware and campaign transformers
 
 ```python
-from sklearn_pipeline.forecast_feats_generator import (
-    DaysTargetEncoder,
+from ml_utils.pipelines.sklearn import (
     BudgetDaysTargetEncoder,
-    DateTimeTargetEncoderCustom,
     CleanStringTransformer,
+    DateTimeTargetEncoderCustom,
+    DaysTargetEncoder,
+    ListStringTargetEncoder,
+    SegmentSizeReplacer,
 )
 
 pipeline = Pipeline(
     [
         ("clean", CleanStringTransformer(columns=["campaign_name", "ad_group"])),
+        ("segment", SegmentSizeReplacer("segment_size", "segment_name", new_value=0)),
         ("days", DaysTargetEncoder("start_date", "end_date", "campaign_duration")),
+        ("budget", BudgetDaysTargetEncoder("budget", "start_date", "end_date")),
         (
-            "budget",
-            BudgetDaysTargetEncoder("budget", "start_date", "end_date", "budget_rate"),
+            "datetime",
+            DateTimeTargetEncoderCustom("impression_time", "ad_format", timezone="UTC"),
         ),
-        ("datetime", DateTimeTargetEncoderCustom("impression_time", "ad_format")),
+        ("names", ListStringTargetEncoder(columns=["campaign_name"])),
     ]
 )
 
 X_out = pipeline.fit_transform(X_train, y_train)
-# Adds: campaign_duration (target-encoded bin), budget_num_days_rate_bin,
-#       format_DOW_target, format_DOM_target
+# Adds: campaign_duration (target-encoded bin), budget_num_days_rate,
+#       budget_num_days_rate_bin, DOW, DOM, format_DOW_target, format_DOM_target,
+#       targeting_campaign_name
+```
+
+Date-based encoders take a `timezone` (IANA name, default `"Asia/Ho_Chi_Minh"`): naive datetimes are treated as local to it and timezone-aware ones are converted.
+
+**`InteractionTargetEncoderCustom`** — target-encodes a group derived from a format column and a reference column, crossed with a third column. Define the group with declarative `rules` or with an `interaction_fn`:
+
+```python
+from ml_utils.pipelines.sklearn import InteractionTargetEncoderCustom
+
+# rules: {format value: [(substrings that must all occur in ref_id, group), ...]}
+# The first matching rule wins; an empty tuple always matches.
+rules = {
+    "carousel_banner": [
+        (("HomeScreen", "TransactionResult"), "carousel_home_result"),
+        (("HomeScreen",), "carousel_home"),
+        ((), "carousel_other"),
+    ],
+    "thin_banner": [(("promotion_hub",), "thin_promotion"), ((), "thin_other")],
+}
+encoder = InteractionTargetEncoderCustom(
+    format="ad_format",
+    column1="city",
+    ref_id="placement_ref",
+    rules=rules,
+    default_group="other_format",  # formats without a matching rule
+)
+X_out = encoder.fit_transform(X_train, y_train)
+# Adds: city_format_ref_interaction_target, city_format_ref_value
+
+
+# Or compute the group with a function of (ref_id value, format value)
+def placement_group(ref_id, ad_format):
+    return f"{ad_format}_{'home' if 'HomeScreen' in str(ref_id) else 'other'}"
+
+
+encoder = InteractionTargetEncoderCustom(
+    "ad_format", "city", "placement_ref", interaction_fn=placement_group
+)
 ```
 
 ---
 
-## `pyspark_pipeline/`
+### `ml_utils.pipelines.spark`
 
-### `preprocessing.py`
+PySpark preprocessing. Requires the `spark` extra; `pyspark` is imported on first use.
 
-End-to-end PySpark preprocessing — imputation, categorical encoding, and feature vector assembly — with save/load support.
+**`PySparkPreprocessingPipeline`** — imputation, categorical encoding, and feature vector assembly, with save/load support.
 
 ```python
-from pyspark_pipeline.preprocessing import PySparkPreprocessingPipeline
+from ml_utils.pipelines.spark import PySparkPreprocessingPipeline
 
 feature_cols = ["age", "income", "city", "product", "days_since_last_txn"]
 
@@ -678,7 +806,7 @@ test_df = pipeline.transform(spark_test_df)
 print(pipeline.metadata["categorical_mappings"])
 # → {"city": {"hanoi": 0, "hcmc": 1, "unknown": -9999, ...}, "product": {...}}
 
-# Persist to GCS
+# Persist to a local directory or GCS
 pipeline.save("gs://my-bucket/pipelines/preprocessing_v1")
 
 # Reload in a serving job
@@ -688,22 +816,19 @@ pipeline = PySparkPreprocessingPipeline.load(
 serving_df = pipeline.transform(spark_serving_df)
 ```
 
----
+`save` and `load` accept `storage_client=` to use a specific `google.cloud.storage.Client` for the metadata file.
 
-## `transformer/`
-
-### `imputer.py`
-
-PySpark ML-compatible imputers, usable standalone or inside a `pyspark.ml.Pipeline`.
+**`ConstantImputer` / `NoOpTransformer`** — PySpark ML transformers, usable standalone or inside a `pyspark.ml.Pipeline`.
 
 ```python
-from transformer.imputer import ConstantImputer, NoOpTransformer
 from pyspark.ml import Pipeline
+
+from ml_utils.pipelines.spark import ConstantImputer
 
 num_imputer = ConstantImputer(inputCols=["age", "income"], defaultValue=-9999)
 cat_imputer = ConstantImputer(inputCols=["city", "product"], defaultValue="unknown")
 
-# Falls back to no-op when inputCols or defaultValue is None
+# Falls back to a no-op when inputCols or defaultValue is unset
 noop = ConstantImputer()  # safe to include unconditionally
 
 pipeline = Pipeline(stages=[cat_imputer, num_imputer])
